@@ -1886,9 +1886,19 @@ fn ensure_display_appearance(
     section_ordinal: usize,
     annotations: &mut Annotations,
     origin: ScopedAppearanceOrigin,
+    material_tree_names: &BTreeMap<String, String>,
 ) -> Result<AppearanceId, CodecError> {
+    // Prefer the Appearance (shader) name SolidWorks shows in its
+    // Appearances tab, recovered from `swXmlContents/MATERIALTREE`, over the
+    // raw "<material name>|<matid>" string `moVisualProperties_c` stores.
+    // See `crate::appearance::material_tree_display_names` for why this join
+    // is by base name rather than by matid.
+    let display_name = material_tree_names
+        .get(crate::appearance::strip_material_instance_suffix(&definition.name))
+        .cloned()
+        .unwrap_or_else(|| definition.name.clone());
     if let Some(existing) = ir.model.appearances.iter().find(|appearance| {
-        appearance.name.as_deref() == Some(definition.name.as_str())
+        appearance.name.as_deref() == Some(display_name.as_str())
             && appearance.base_color == Some(definition.color)
     }) {
         return Ok(existing.id.clone());
@@ -1919,7 +1929,7 @@ fn ensure_display_appearance(
     )?;
     ir.model.appearances.push(Appearance {
         id: id.clone(),
-        name: Some(definition.name.clone()),
+        name: Some(display_name),
         asset_guid: None,
         library_id: None,
         visual_guid: None,
@@ -2069,6 +2079,7 @@ fn push_display_meshes(
     annotations: &mut Annotations,
     unknowns: &mut Vec<UnknownRecord>,
     eligible_features: &BTreeSet<FeatureSourceId>,
+    material_tree_names: &BTreeMap<String, String>,
 ) -> Result<DisplayPush, CodecError> {
     let feature_appearance_sources = crate::appearance::feature_assignments(scan)
         .into_iter()
@@ -2202,6 +2213,7 @@ fn push_display_meshes(
                     display.ordinal(),
                     annotations,
                     ScopedAppearanceOrigin::DisplayList,
+                    material_tree_names,
                 )?;
                 ir.model.appearance_bindings.push(AppearanceBinding {
                     id: cadmpeg_ir::ids::AppearanceBindingId::compose(
@@ -2865,6 +2877,7 @@ fn build_ir(
     } else {
         Vec::new()
     };
+    let material_tree_names = crate::appearance::material_tree_display_names(scan);
     for (index, definition) in appearance_definitions.into_iter().enumerate() {
         let id = AppearanceId::compose(
             &cadmpeg_ir::identity_namespace!("sldprt", "appearance", "material"),
@@ -2878,9 +2891,16 @@ fn build_ir(
             "moVisualProperties_c",
             Exactness::ByteExact,
         )?;
+        // See `ensure_display_appearance` for why the MATERIALTREE-derived
+        // shader name is preferred over the raw "<material name>|<matid>"
+        // string when one is available.
+        let name = material_tree_names
+            .get(crate::appearance::strip_material_instance_suffix(&definition.name))
+            .cloned()
+            .unwrap_or(definition.name);
         ir.model.appearances.push(Appearance {
             id,
-            name: Some(definition.name),
+            name: Some(name),
             asset_guid: None,
             library_id: None,
             visual_guid: None,
@@ -2900,6 +2920,7 @@ fn build_ir(
         &mut annotations,
         &mut unknowns,
         &native_appearance_plan.feature_sources,
+        &material_tree_names,
     )?;
     let mut matched_feature_sources = native_appearance_plan.feature_sources.clone();
     for source in &push.matched_feature_sources {
@@ -3017,6 +3038,7 @@ fn build_ir(
             choice.ordinal,
             &mut annotations,
             ScopedAppearanceOrigin::VisualState,
+            &material_tree_names,
         )?;
         if let Some(face) = ir
             .geometry
