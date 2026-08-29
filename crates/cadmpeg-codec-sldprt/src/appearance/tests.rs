@@ -80,6 +80,31 @@ fn feature_visual_record(source_id: u32, timestamp: u32, rgb: [u8; 3]) -> Vec<u8
     record
 }
 
+/// Build a UTF-16LE `swXmlContents/MATERIALTREE` payload (BOM-prefixed, like
+/// the real block) with one `<material>` entry per `(base_name, shader_name)`
+/// pair.
+fn material_tree_block(materials: &[(&str, &str)]) -> Vec<u8> {
+    use std::fmt::Write;
+
+    let mut xml = String::from(
+        "<?xml version=\"1.0\"?>\n\
+         <mstns:materials xmlns:mstns=\"http://www.solidworks.com/sldmaterials\">\n\
+         <classification name=\"Test\">\n",
+    );
+    for (base_name, shader_name) in materials {
+        let _ = writeln!(
+            xml,
+            "<material name=\"{base_name}\" matid=\"1\">\
+             <shaders><pwshader2 path=\"\\x\\y.p2m\" name=\"{shader_name}\"/></shaders>\
+             </material>"
+        );
+    }
+    xml.push_str("</classification>\n</mstns:materials>");
+    let mut bytes = vec![0xff, 0xfe];
+    bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
+    bytes
+}
+
 fn framed_surface_reference(class: &str, source_id: u32, local_id: u32) -> Vec<u8> {
     let units = format!("{class},{source_id},{local_id},opaque")
         .encode_utf16()
@@ -449,4 +474,70 @@ fn decode_binds_adjacent_entity53_color_to_disc14_face() {
         .base_color
         .unwrap();
     assert_eq!([color.r, color.g, color.b], [1.0, 0.125, 0.0]);
+}
+
+#[test]
+fn strip_material_instance_suffix_removes_only_a_numeric_matid_tail() {
+    assert_eq!(
+        super::strip_material_instance_suffix("materiály|S235JR|231"),
+        "materiály|S235JR"
+    );
+    assert_eq!(super::strip_material_instance_suffix("Steel"), "Steel");
+    // A trailing `|` segment that is not purely numeric is not the matid
+    // convention; leave the name alone rather than guess.
+    assert_eq!(
+        super::strip_material_instance_suffix("Vendor|Grade 5"),
+        "Vendor|Grade 5"
+    );
+}
+
+#[test]
+fn material_fallback_prefers_materialtree_shader_name_over_raw_matid_suffix() {
+    // Reproduces the real-world case: a `moVisualProperties_c` record names
+    // the material "<base>|<matid>" verbatim, while `MATERIALTREE` records a
+    // different matid for the same base name and the actual Appearance
+    // (shader) name a SolidWorks user sees, e.g. "materialy|S235JR|231" in
+    // the visual-property record vs. `matid="237"` plus shader name
+    // "carbon steel" in MATERIALTREE. (ASCII stand-in for the accented
+    // Czech name observed in the field: `material_payload`'s length prefix
+    // is a byte count, so a non-ASCII fixture name would need UTF-16 unit
+    // accounting this test does not need to exercise.)
+    let mut source = sldprt_with_body(&triangle_body());
+    source.extend(make_block(
+        0x40,
+        "SWObjects",
+        &material_payload("materialy|S235JR|231", [32, 64, 128]),
+    ));
+    source.extend(make_block(
+        0x43,
+        "swXmlContents/MATERIALTREE",
+        &material_tree_block(&[("materialy|S235JR", "carbon steel")]),
+    ));
+
+    let result = SldprtCodec
+        .decode(&mut Cursor::new(source), &DecodeOptions::default())
+        .unwrap();
+    assert_eq!(result.ir().model.appearances.len(), 1);
+    assert_eq!(
+        result.ir().model.appearances[0].name.as_deref(),
+        Some("carbon steel")
+    );
+    // The color still comes byte-exact from the moVisualProperties_c record,
+    // not from MATERIALTREE's swatch color.
+    let color = result.ir().model.appearances[0].base_color.unwrap();
+    assert!((color.r - 32.0 / 255.0).abs() < 1e-6);
+    assert!((color.g - 64.0 / 255.0).abs() < 1e-6);
+    assert!((color.b - 128.0 / 255.0).abs() < 1e-6);
+}
+
+#[test]
+fn material_fallback_keeps_raw_name_when_materialtree_has_no_matching_material() {
+    let f = sldprt_with_body_and_material(&triangle_body(), "Steel", [32, 64, 128]);
+    let result = SldprtCodec
+        .decode(&mut Cursor::new(f), &DecodeOptions::default())
+        .unwrap();
+    assert_eq!(
+        result.ir().model.appearances[0].name.as_deref(),
+        Some("Steel")
+    );
 }

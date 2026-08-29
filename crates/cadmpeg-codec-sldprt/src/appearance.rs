@@ -255,6 +255,98 @@ pub(crate) fn feature_assignments(scan: &ContainerScan) -> Vec<FeatureAppearance
     assignments
 }
 
+/// Shader (Appearance) display names for physical Materials, keyed by base
+/// material name.
+///
+/// `swXmlContents/MATERIALTREE` is a UTF-16LE XML block (BOM-prefixed,
+/// unlike the UTF-8 XML sections read elsewhere in this crate) listing every
+/// physical Material referenced by the part. Each `<material>` entry carries
+/// the `SolidWorks` Appearance `SolidWorks` auto-binds to that Material, e.g.:
+///
+/// ```xml
+/// <material name="materiály|S235JR" matid="237">
+///   <shaders>
+///     <pwshader2 path="\metal\steel\carbon steel.p2m" name="carbon steel" .../>
+///     ...
+///   </shaders>
+/// </material>
+/// ```
+///
+/// `definitions()` and `inline_definitions()` (below) instead recover this
+/// same material's *name* from a `moVisualProperties_c` visual-property
+/// record elsewhere in the file, verbatim as `SolidWorks` stored it there:
+/// `"<base name>|<matid>"`, e.g. `"materiály|S235JR|231"`. That string is a
+/// correct byte-exact transcription, but it is not the Appearance name a
+/// user sees in `SolidWorks`' Appearances tab ("carbon steel"); this
+/// function supplies the join.
+///
+/// The `matid` on the two sides does not always agree (observed on a real
+/// part: MATERIALTREE says `matid="237"` for `"materiály|S235JR"`, while the
+/// `moVisualProperties_c` record elsewhere carries the suffix `"|231"` for
+/// the same material) — `SolidWorks` apparently persists more than one
+/// matid-tagged copy of the same material identity across the file. Joining
+/// on the base name instead of the full `"name|matid"` string is safe here
+/// because a single `MATERIALTREE` lists at most one `<material>` per
+/// distinct base name.
+pub(crate) fn material_tree_display_names(scan: &ContainerScan) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    for section in scan
+        .sections()
+        .filter(|section| section.name() == Some("swXmlContents/MATERIALTREE"))
+    {
+        let Some(text) = decode_utf16le_xml(section.payload()) else {
+            continue;
+        };
+        let Ok(document) = roxmltree::Document::parse(&text) else {
+            continue;
+        };
+        for material in document
+            .descendants()
+            .filter(|node| node.has_tag_name("material"))
+        {
+            let Some(base_name) = material.attribute("name") else {
+                continue;
+            };
+            let Some(shader_name) = material
+                .descendants()
+                .find(|node| node.has_tag_name("pwshader2"))
+                .and_then(|shader| shader.attribute("name"))
+            else {
+                continue;
+            };
+            names.insert(base_name.to_string(), shader_name.to_string());
+        }
+    }
+    names
+}
+
+fn decode_utf16le_xml(bytes: &[u8]) -> Option<String> {
+    let bytes = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
+    if !bytes.len().is_multiple_of(2) || bytes.is_empty() {
+        return None;
+    }
+    let units = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect::<Vec<_>>();
+    String::from_utf16(&units).ok()
+}
+
+/// Strip a `moVisualProperties_c`-style `"<base name>|<matid>"` name down to
+/// its base name, when the suffix after the last `|` is a plain decimal
+/// instance id. Names with no such suffix (or a non-numeric one, which is
+/// not this convention) are returned unchanged.
+pub(crate) fn strip_material_instance_suffix(name: &str) -> &str {
+    match name.rsplit_once('|') {
+        Some((base, suffix))
+            if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => name,
+    }
+}
+
 /// Resolve the verified `DisplayLists` precedence: body, feature, then face.
 pub(crate) fn resolve_display_appearances(
     scan: &ContainerScan,

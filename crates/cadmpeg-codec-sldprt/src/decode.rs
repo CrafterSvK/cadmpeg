@@ -2082,9 +2082,19 @@ fn ensure_display_appearance(
     definition: &crate::appearance::AppearanceDefinition,
     section_ordinal: usize,
     annotations: &mut Annotations,
+    material_tree_names: &BTreeMap<String, String>,
 ) -> AppearanceId {
+    // Prefer the Appearance (shader) name SolidWorks shows in its
+    // Appearances tab, recovered from `swXmlContents/MATERIALTREE`, over the
+    // raw "<material name>|<matid>" string `moVisualProperties_c` stores.
+    // See `crate::appearance::material_tree_display_names` for why this join
+    // is by base name rather than by matid.
+    let display_name = material_tree_names
+        .get(crate::appearance::strip_material_instance_suffix(&definition.name))
+        .cloned()
+        .unwrap_or_else(|| definition.name.clone());
     if let Some(existing) = ir.model.appearances.iter().find(|appearance| {
-        appearance.name.as_deref() == Some(definition.name.as_str())
+        appearance.name.as_deref() == Some(display_name.as_str())
             && appearance.base_color == Some(definition.color)
     }) {
         return existing.id.clone();
@@ -2103,7 +2113,7 @@ fn ensure_display_appearance(
     );
     ir.model.appearances.push(Appearance {
         id: id.clone(),
-        name: Some(definition.name.clone()),
+        name: Some(display_name),
         asset_guid: None,
         library_id: None,
         visual_guid: None,
@@ -2135,6 +2145,7 @@ fn build_geometry_ir(
 > {
     let mut ir = CadIr::empty(Units::default());
     let appearance_definitions = crate::appearance::definitions(scan);
+    let material_tree_names = crate::appearance::material_tree_display_names(scan);
     ir.source = Some(source_meta(scan, header));
     let mut annotations = std::mem::take(&mut brep.annotations);
     let mut histories = crate::history::histories(scan, &mut annotations);
@@ -2613,9 +2624,16 @@ fn build_geometry_ir(
             "moVisualProperties_c",
             Exactness::ByteExact,
         );
+        // See `ensure_display_appearance` for why the MATERIALTREE-derived
+        // shader name is preferred over the raw "<material name>|<matid>"
+        // string when one is available.
+        let name = material_tree_names
+            .get(crate::appearance::strip_material_instance_suffix(&definition.name))
+            .cloned()
+            .unwrap_or(definition.name);
         ir.model.appearances.push(Appearance {
             id,
-            name: Some(definition.name),
+            name: Some(name),
             asset_guid: None,
             library_id: None,
             visual_guid: None,
@@ -2683,6 +2701,7 @@ fn build_geometry_ir(
                     definition,
                     display.ordinal(),
                     &mut annotations,
+                    &material_tree_names,
                 );
                 ir.model.appearance_bindings.push(AppearanceBinding {
                     id: format!(
